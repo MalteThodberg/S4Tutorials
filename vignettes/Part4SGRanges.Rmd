@@ -245,10 +245,3 @@ gcr + 10
 isDisjoint(gcr)
 findOverlaps(gcr, shift(gcr, 5))
 ```
-
-Other notes:
-
--   Adding package roxygen2 docs to a package
--   Virtual classes in Bioconductor
--   Avoid making new generics: BiocGenerics and coercions
--   ???
