@@ -1,0 +1,243 @@
+---
+title: "Extending Bioconductor S4-classes, Part 2: Vector"
+author: "Malte Thodberg"
+package: S4Tutorials
+output: 
+  BiocStyle::html_document
+vignette: >
+  %\VignetteIndexEntry{Extending Bioconductor S4-classes, Part 2: Vector}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}  
+---
+
+```{r, include = FALSE}
+knitr::opts_chunk$set(
+  collapse = TRUE,
+  comment = "#>"
+)
+```
+
+## Background and audience
+
+This document is part of a small series on S4-classes in Bioconductor. The intended audience is intermediate to advanced level R-coders with basic knowledge of the S4 OOP system, but who are specifically interested developing new Bioconductor packages using S4.
+
+For background information on S4 in R see <https://adv-r.hadley.nz/s4.html> and <https://r-pkgs.org/man.html#man-s4>
+
+For background information on S4 in Bioconductor see the official developer guide at <https://contributions.bioconductor.org/index.html> and Hervé Pagès's canonical slides on S4 in Bioconductor: <https://bioconductor.org/help/course-materials/2017/Zurich/S4-classes-and-methods.html>
+
+## The `Vector` class
+
+The `Vector` virtual class functions as the core of the `S4Vectors` package in Bioconductor and has over 90 subclasses. It serves a purpose similar to the standard vector in base R, providing a framework for representing vector-like objects as S4 objects.
+
+In the context of the `S4Vectors` package, a vector-like object is defined as an ordered, finite collection of elements that supports three main properties:
+
+-   A defined length or number of elements.
+-   The ability to extract elements to create new vector-like objects.
+-   The capability to concatenate with other vector-like objects to build larger ones.
+
+Additionally, the `Vector` class supports the storage of important annotations. This includes global metadata that describes the object as a whole (accessed via the `metadata` accessor, handled via inheritance from the `Annotated` class described in the previous vignette), as well as element-wise metadata (accessed via the `mcols` accessor) that annotates individual elements within the vector.
+
+If you are familiar with the `tidyverse`, the `Vector` virtual class largely covers the same functionality as the `vtcrs` package. Inspired by this, this document shows how to implement an S4-class for storing percentages with both parallel and non-parallel slots.
+
+The advantages of extending the `Vector` class:
+
+-   `length()` and `[]` functions.
+-   `mcols()` getter and setter.
+-   Validation of the "parallel" slots
+-   Use the new class as columns in `DataFrame`
+
+Checklist for extending the `Vector` class:
+
+-   Define the S4 class that extend the `Vector` virtual class
+-   Define a `validity`-method.
+-   Specify which new slots are parallel
+-   Define getter and setter generics/methods.
+-   Create a user-facing constructor.
+-   Implement a `show` method.
+-   Implement coercions.
+-   Optional: implement `showAsCell` for `DataFrame` compatability.
+-   Optional: `order` and `sameAsPreviousRow` if you need sorting.
+
+## Example implementation
+
+### Central functionality
+
+In this example, we will implement a class for a vector of percentages (**the parallel slot**) with a slot for storing how many decimals should be shown when printing the class (**the non-parallel slot**).
+
+We first implement the basic S4 infrastructure. Note, if the function definitions passed to the `setValidity2`, `setMethod` or other generics become to long they can be stored in a hidden function prefaced with `.`:
+
+```{r, results = 'hide', message = FALSE, warning = FALSE}
+library(S4Vectors)
+
+# Class definition and low-level constructor
+.Percentage <- setClass("Percentage",
+                        contains="Vector",
+                        slots = list(vec = "numeric",
+                                     dec = "integer"))
+
+# Class validity: Note we use the Bioconductor-native setValidity2
+.validate_Percentage <- function(x){
+    if(any(x@vec > 1.0 | x@vec < 0.0, na.rm=TRUE)) {
+        return(wmsg("percentages must be between 0-1"))
+    }
+
+    if(length(x@dec) != 1) {
+        return(wmsg("Decimals must a single integer"))
+    }
+
+    TRUE
+}
+
+setValidity2("Percentage", .validate_Percentage)
+```
+
+We now specify which slots are parallel, meaning they will automatically be subset by [] and validated for length equality alongside mcols. Non-parallel slots stay constant no matter how the object is subset.
+
+```{r, results = 'hide', message = FALSE, warning = FALSE}
+# Parallel Slots
+setMethod("parallel_slot_names", "Percentage",
+          function(x) c("vec", callNextMethod())
+)
+```
+
+Next we add the usual getters/setters and user-facing constructor. To avoid making too many new generics, we re-use the `score` generic from `BiocGenerics` and only make a new generic for the decimal points:
+
+```{r, results = 'hide', message = FALSE, warning = FALSE}
+# Generics
+setGeneric("decimals", function(x, ...) standardGeneric("decimals"))
+setGeneric("decimals<-", function(x, value) standardGeneric("decimals<-"))
+
+# Getters
+setMethod("score", "Percentage", function(x){x@vec})
+setMethod("decimals", "Percentage", function(x){x@dec})
+
+# Setters
+setReplaceMethod("decimals", "Percentage", function(x, value){
+    x@dec <- as.integer(value)
+    validObject(x)
+    x
+})
+
+# User facing constructor
+Percentage <- function(fractions, decimals=1L){
+    o <- .Percentage(vec=fractions,
+                     dec=as.integer(decimals))
+    validObject(o)
+    o
+}
+```
+
+We also add some basic coercions to and from base R vectors:
+
+```{r, results = 'hide', message = FALSE, warning = FALSE}
+# Coercing to a Percentage
+setAs("numeric", "Percentage", def = function(from){Percentage(from)})
+
+# Coercing from a percentage
+setAs("Percentage", "numeric", def = function(from){score(from)})
+setAs("Percentage", "integer", def = function(from){as.integer(score(from) * 100)})
+```
+
+Now we are ready for a key implementation: Whenever we print the `Percentage` class, it should show decimals according decimals slot. We implement this by first defining a coercion to a character vector:
+
+```{r, results = 'hide', message = FALSE, warning = FALSE}
+# Coercion from Percentage to character
+.percentage2char <- function(from){
+    scales::percent(score(from), accuracy = 1 / 10^decimals(from))
+}
+
+setAs("Percentage", "character", .percentage2char)
+
+# Show method using the coercion:
+.show_Percentage <- function(object){
+    cat("Percentage-object (length =", length(object),"):\n")
+    cat(as(object, "character"))
+}
+
+setMethod("show", "Percentage", .show_Percentage)
+```
+
+Let's test everything is working:
+
+```{r}
+# Create a new Percentage object
+p <- Percentage(c(0.153, 0.428, 0.991, 0.05), decimals = 2)
+
+# Update the display decimals
+decimals(p) <- 1
+p
+
+# Attach parallel metadata
+mcols(p) <- DataFrame(
+  sample_id = c("Sample_A", "Sample_B", "Sample_C", "Sample_D"),
+  qc_pass = c(TRUE, TRUE, FALSE, TRUE)
+)
+
+mcols(p)
+
+# Coerce back to base R types
+as(p, "numeric")
+as(p, "integer")
+
+# Test the class won't allow us to make an invalid object:
+try(Percentage(rnorm(10)))
+```
+
+A neat feature of `S4Vectors` is that anything that inherits from the `Vector` class can be used as a column in a `DataFrame`. While this works out-of-the-box, we usually want to implement a `showAsCell` method so the `DataFrame` can format our object nicely:
+
+```{r}
+# Define the showAsCell method
+setMethod("showAsCell", "Percentage", function(object) as(object, "character"))
+
+# Test in a DataFrame
+DataFrame(perc=p)
+```
+
+### Adding sorting
+
+Note that we get an error if we try to sort the new class:
+
+```{r}
+try(sort(p))
+```
+
+This is because we haven't yet added the necessary machinery for sorting. The details of this are described in `?Vector-comparison`. At the most basic level, we just need to define an `order` method and a `sameAsPreviousROW` method to make everything work out-of-the-box.
+
+```{r}
+# Order method
+.order_percentage <- function(..., na.last=TRUE, decreasing=FALSE, method="auto"){
+    #print("called quad order")
+    args <- list(...)
+    stopifnot("order-method for Percentage can only take one input" = length(args) == 1,
+              "decreasing must be TRUE or FALSE"=isTRUEorFALSE(decreasing))
+
+    # We just need to sort the values themselves
+    o <- order(score(args[[1]]),
+               method = method,
+               decreasing = decreasing,
+               na.last = na.last)
+
+    # Return
+    o
+}
+    
+setMethod("order", "Percentage", .order_percentage)
+
+# sameAsPreviousROW-method
+setMethod("sameAsPreviousROW", "Percentage", function(x) sameAsPreviousROW(score(x)))
+```
+
+Now all the `Vector` comparison methods will work:
+
+```{r}
+# Sorting
+order(p)
+sort(p)
+
+# Comparing
+sameAsPreviousROW(p)
+p == p
+unique(p)
+```
+
+These rely on the default implementations in `S4Vectors` building upon `order` and `sameAsPreviousROW`. For more complicated `Vector` extensions, you might need to overwrite specific methods for better performance and to handle edge cases.

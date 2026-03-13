@@ -1,0 +1,25 @@
+Package: S4Tutorials
+Type: Package
+Title: Tutorials for S4 OOP in R/Bioconductor
+Version: 0.1.0
+Authors@R: c(
+    person(
+      "Malte", "Thodberg",
+      email = "maltethodberg@gmail.com",
+      role = c("aut", "cre")
+    )
+  )
+Description: Tutorials on working with S4 classes in Bioconductor with a focus on practical copy-pasteable templates.
+License: GPL (>= 3)
+Encoding: UTF-8
+LazyData: true
+Suggests: 
+    BiocBaseUtils,
+    BiocStyle,
+    GenomicRanges,
+    knitr,
+    methods,
+    rmarkdown,
+    S4Vectors,
+    scales
+VignetteBuilder: knitr

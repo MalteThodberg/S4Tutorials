@@ -1,0 +1,254 @@
+---
+title: "Extending Bioconductor S4-classes, Part 4: GRanges"
+author: "Malte Thodberg"
+package: S4Tutorials
+output: 
+  BiocStyle::html_document
+vignette: >
+  %\VignetteIndexEntry{Extending Bioconductor S4-classes, Part 4: GRanges}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}  
+---
+
+```{r, include = FALSE}
+knitr::opts_chunk$set(
+  collapse = TRUE,
+  comment = "#>"
+)
+```
+
+## Background and audience
+
+This document is part of a small series on S4-classes in Bioconductor. The intended audience is intermediate to advanced level R-coders with basic knowledge of the S4 OOP system, but who are specifically interested developing new Bioconductor packages using S4.
+
+For background information on S4 in R see <https://adv-r.hadley.nz/s4.html> and <https://r-pkgs.org/man.html#man-s4>
+
+For background information on S4 in Bioconductor see the official developer guide at <https://contributions.bioconductor.org/index.html> and Hervé Pagès's canonical slides on S4 in Bioconductor: <https://bioconductor.org/help/course-materials/2017/Zurich/S4-classes-and-methods.html>
+
+## The `GRanges` class
+
+The `GRanges` S4 class is the Bioconductor standard for representing genomic intervals. It achieves massive memory efficiency by storing highly repetitive data, such as chromosomes (`seqnames`) and `strand` information, as Run-Length Encoded (`Rle`) vectors. This structural choice compresses millions of contiguous features into a negligible memory footprint while maintaining a strictly typed biological contract for downstream analysis.
+
+It also features blazing fast in-memory overlap operations via the `findOverlaps()` method, using a highly optimized NCList algorithm, making it the fastest interval-matching tool within R.
+
+A typical `GRanges` use-case is extending the core genomic interval with new data. The most common way to do this is by appending to the `mcols()` (metadata columns) slot. **So why extend the `GRanges` class with a dedicated slot?**
+
+You should only take the S4 subclassing route when you need **strict structural guarantees** or **method dispatch**. If you just need to carry data around, stick to `mcols`. Subclassing S4 vectors requires extra maintenance, but it gives you immense power to enforce biological rules (e.g., ensuring a `gc` content metric is always strictly numeric and bound between 0 and 1).
+
+The advantages of formally extending the `GRanges` class include:
+
+-   Enforcing strict `validity` checks on your custom data.
+
+-   Dispatching custom generic methods specific to your new subclass.
+
+-   Inheriting all Vector and GRanges functionality (metadata, mcols, `[]`, length, ranges, seqinfo, findOverlaps, etc) out of the box.
+
+Checklist for extending `GRanges`:
+
+-   Define the S4 class extending the `GRanges` class with the proper prototype.
+
+-   Define a `validity`-method.
+
+-   Specify which new slots are parallel (to inherit subsetting/combining).
+
+-   Define getter and setter generics/methods.
+
+-   Create a user-facing constructor with recycling logic.
+
+-   Implement coercions.
+
+-   Define a robust `show` method.
+
+## Example implementation
+
+### Setting up the new class
+
+In this example, we will make a new subclass of `GRanges` with a dedicated, highly validated slot for GC-content. As `GRanges` inherits from the virtual `Vector` class, we need to define a new class and specify the new parallel slot:
+
+```{r, results = 'hide', message = FALSE, warning = FALSE}
+library(S4Vectors)
+library(GenomicRanges)
+
+# Class definition and low-level constructor
+.GCRanges <- setClass("GCRanges",
+                    contains="GRanges",
+                    slots=c(gc="numeric"))
+
+# Class validity: We only need to validate the new slot
+.validate_GCRanges <- function(x){
+    errors <- character()
+    
+    if(length(x@gc) != length(x)) {
+        errors <- c(errors, "Length of 'gc' slot must be same as the object length.")
+    }
+    
+    # Check boundaries, ignoring NAs safely
+    if(any(x@gc > 1.0 | x@gc < 0.0, na.rm=TRUE)) {
+        errors <- c(errors, "GC-content must be between 0.0 and 1.0.")
+    }
+
+    if(length(errors) == 0) TRUE else errors
+}
+
+setValidity2("GCRanges", .validate_GCRanges)
+
+# Parallel Slots
+setMethod("parallel_slot_names", "GCRanges",
+          function(x) c("gc", callNextMethod())
+)
+```
+
+Then we define a new generic and set of methods for modifying the new slot. Notice we use `rep_len` to ensure the provided value recycles over the length of the object, mirroring standard base-R vector behavior.
+
+```{r, results = 'hide', message = FALSE, warning = FALSE}
+# Generics
+setGeneric("GCcontent", function(x, ...) standardGeneric("GCcontent"))
+setGeneric("GCcontent<-", function(x, value) standardGeneric("GCcontent<-"))
+
+# Getter method
+setMethod("GCcontent", "GCRanges", function(x){x@gc})
+
+# Setter method
+setReplaceMethod("GCcontent", "GCRanges", function(x, value){
+    x@gc <- rep_len(as.numeric(value), length(x))
+    validObject(x)
+    x
+})
+```
+
+For the user-facing constructor, we can reuse the very robust `GRanges` constructor first and then make the subclass:
+
+```{r, results = 'hide', message = FALSE, warning = FALSE}
+# User facing constructor
+GCRanges <- function(seqnames=NULL, ranges=NULL, strand=NULL, gc=NULL, ..., seqinfo=NULL, seqlengths=NULL){
+    
+    # Build a regular GRanges. Make sure to pass along the arguments!
+    o <- GRanges(seqnames=seqnames, 
+                 ranges=ranges, 
+                 strand=strand, 
+                 ..., 
+                 seqinfo=seqinfo, 
+                 seqlengths=seqlengths)
+    
+    # Handle the custom slot with R-like recycling
+    if(is.null(gc)){
+        # If no GC is provided, fill with NAs based on the length of the ranges
+        gc <- rep(NA_real_, length(o))
+    } else if (length(gc) != length(o)) {
+        # Standard recycling if lengths don't match
+        gc <- rep_len(gc, length(o))
+    }
+    
+    # Build the GCRanges subclass
+    res <- .GCRanges(o, gc=as.numeric(gc))
+    
+    # Final check and return
+    validObject(res)
+    res
+}
+```
+
+For convenience, we can also define some useful coercions to and from other common classes. While there is a default method for converting a `GCRanges` back into a `GRanges`, it drops our custom slot. We'll overwrite this so we don't lose data!
+
+```{r, results = 'hide', message = FALSE, warning = FALSE}
+# Coercion from GRanges to character
+.gcranges2char <- function(from, to){
+    paste0(as(from, "GRanges"), "_", GCcontent(from))
+}
+
+setAs("GCRanges", "character", .gcranges2char)
+
+# Coercion from GCRanges to GRanges
+.gcranges2granges <- function(from, to){
+  # Build base
+  o <- GRanges(seqnames=seqnames(from),
+            ranges=ranges(from),
+            strand=strand(from),
+            seqinfo=seqinfo(from))
+
+  # Attach data
+  mcols(o) <- cbind(gc=GCcontent(from), mcols(from))
+  metadata(o) <- metadata(from)
+
+  # Return
+  o
+}
+
+setAs("GCRanges", "GRanges", .gcranges2granges)
+```
+
+We want to implement a new `show` method for the `GCRanges` class. We could easily do this from scratch; however, there is machinery already present in `GenomicRanges` that we can re-use. Rather confusingly though, this is based on the functionality of the `extraColumnSlotNames` method, which is no longer exported but still used internally.
+
+Here is how we can define a new method for the non-exported generic to make everything work out of the box:
+
+```{r, results = 'hide', message = FALSE, warning = FALSE}
+# In an interactive R-session:
+extraColumnSlotNames <- GenomicRanges:::extraColumnSlotNames
+
+# Or in your your NAMESPACE file if you are developing a package:
+# importFrom(GenomicRanges, extraColumnSlotNames)
+
+# Now that it's visible, we can define the method
+setMethod("extraColumnSlotNames", "GCRanges", function(x) c("gc"))
+
+# And finally reuse the show method
+setMethod("show", "GCRanges", function(object)
+        GenomicRanges:::show_GenomicRanges(object, 
+                                           print.classinfo=TRUE, 
+                                           print.seqinfo=TRUE, 
+                                           coerce.internally.to.GRanges=FALSE)
+)
+```
+
+There are other such remnants of cut or unused functionality in the `GenomicRanges` package, for example the `DelegatingGenomicRanges` and `Constraint` classes.
+
+We can also define the `showAsCell` method to use `GCRanges` inside `DataFrame`:
+
+```{r, results = 'hide', message = FALSE, warning = FALSE}
+setMethod("showAsCell", "GCRanges", function(object) as(object, "character"))
+```
+
+### Testing it out
+
+Now we can test out all the new functionality of the `GCRanges` class:
+
+```{r}
+# An empty GCRanges
+gc0 <- GCRanges()
+
+# Re-use the character shortcut from GRanges to make a GCRanges:
+gcr <- GCRanges(paste0("chr1:", 1:10), 
+                gc=runif(10), 
+                group=sample(letters, 10))
+
+# Notice how the show method perfectly integrates the custom 'gc' slot:
+gcr[2:5]
+
+# We can coerce GCRanges into different other types
+as(gcr, "character")
+
+# Or coerce it back into the back the parent class, moving the gc slot into a standard mcols
+as(gcr, "GRanges")
+
+# We get validation errors if we try make an invalid object
+try(GCRanges(paste0("chr1:", 1:10), gc=runif(10) + 1.5)) # Fails: GC out of bounds
+
+# R-like recycling via our custom setter
+GCcontent(gcr) <- 0.5
+gcr[1:3]
+
+# We can also use it in a DataFrame
+DataFrame(gcr=GCRanges(paste0("chr1:", 1:100), gc=runif(100)))
+
+# All the regular GRanges functions are natively supported, e.g:
+gcr + 10
+isDisjoint(gcr)
+findOverlaps(gcr, shift(gcr, 5))
+```
+
+Other notes:
+
+-   Adding package roxygen2 docs to a package
+-   Virtual classes in Bioconductor
+-   Avoid making new generics: BiocGenerics and coercions
+-   ???

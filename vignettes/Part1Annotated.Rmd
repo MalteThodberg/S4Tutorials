@@ -1,0 +1,256 @@
+---
+title: "Extending Bioconductor S4-classes, Part 1: Annotated"
+author: "Malte Thodberg"
+package: S4Tutorials
+output: 
+  BiocStyle::html_document
+vignette: >
+  %\VignetteIndexEntry{Extending Bioconductor S4-classes, Part 1: Annotated}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}  
+---
+
+```{r, include = FALSE}
+knitr::opts_chunk$set(
+  collapse = TRUE,
+  comment = "#>"
+)
+```
+
+
+
+## Background and audience
+
+This document is part of a small series on S4-classes in Bioconductor. The intended audience is intermediate to advanced level R-coders with basic knowledge of the S4 OOP system, but who are specifically interested developing new Bioconductor packages using S4.
+
+For background information on S4 in R see <https://adv-r.hadley.nz/s4.html> and <https://r-pkgs.org/man.html#man-s4>
+
+For background information on S4 in Bioconductor see the official developer guide at <https://contributions.bioconductor.org/index.html> and Hervé Pagès's canonical slides on S4 in Bioconductor: <https://bioconductor.org/help/course-materials/2017/Zurich/S4-classes-and-methods.html>
+
+## The `Annotated` class
+
+The `Annotated` class from the `S4Vectors` package is one of the most foundational parent classes in Bioconductor. While developers interact more directly with classes like `Vector` or `SummarizedExperiment`, almost all core Bioconductor data structures inherit from `Annotated`.
+
+This document describes how to extend the `Annotated` class in your Bioconductor package and, in the process, highlights some of the basic principles and advantages of S4.
+
+The advantages of extending the `Annotated` class:
+
+-   You can access the standard `metadata()` functionality for storing arbitrary related to your new class
+
+Checklist for extending the Annotated-class:
+
+-   Define the S4-class and its slots.
+-   **Make your S4-class extend the virtual `Annotated` class.**
+-   Define a `validity`-method.
+-   Create a user-facing constructor.
+-   Define getter and setter generics/methods.
+-   Implement a `show` method.
+-   Implement coercions.
+
+## Example implementation
+
+### A base R S4-class
+
+Let's start with implementing a typical S4-class, starting with the basic S4-class infrastructure:
+
+```{r}
+#| output: false
+library(methods)
+
+# Class-definition and low-level constructor
+.ScatterPoints <- setClass(
+  "ScatterPoints",
+  slots = c(
+    xcoords = "numeric",
+    ycoords = "numeric"
+  )
+)
+
+# validity-method
+setValidity("ScatterPoints", function(object) {
+  errors <- character() # Best practice: Accumulate all errors rather than returning early.
+
+  if (length(object@xcoords) != length(object@ycoords)) {
+    errors <- c(errors, "The lengths of 'xcoords' and 'ycoords' must be identical.")
+  }
+  
+  if (length(errors) == 0) TRUE else errors
+})
+```
+
+A key feature of S4 (in both base R and Bioconductor) is "encapsulation": The user should never need to access slots directly using `@`, but instead use getter and setter functions.
+
+This has two advantages:
+
+-   A check (`validObject()`) can always be run when modifying the slots of the objects, ensuring the object stays valid after modification.
+-   The developer can change the underlying implementation of the class without breaking the user's code, so long as the getters and setters behave the same.
+
+Because of this, it's good practice to define getters/setters before any other methods. Good practice dictates that even the package developer should use these internally!
+
+```{r}
+#| output: false
+
+# Set up new generic functions
+setGeneric("xcoords", function(object) standardGeneric("xcoords"))
+setGeneric("ycoords", function(object) standardGeneric("ycoords"))
+
+setGeneric("xcoords<-", function(object, value) standardGeneric("xcoords<-"))
+setGeneric("ycoords<-", function(object, value) standardGeneric("ycoords<-"))
+
+# Getters
+setMethod("xcoords", "ScatterPoints", function(object) object@xcoords)
+setMethod("ycoords", "ScatterPoints", function(object) object@ycoords)
+
+# Setters
+setReplaceMethod("xcoords", "ScatterPoints", function(object, value) {
+  object@xcoords <- as.numeric(value)
+  validObject(object) # Forces the validity check to run immediately
+  object
+})
+
+setReplaceMethod("ycoords", "ScatterPoints", function(object, value) {
+  object@ycoords <- as.numeric(value)
+  validObject(object) 
+  object
+})
+```
+
+Now we define our user-facing constructor and our show method. Notice how the show method relies entirely on the `xcoords()` and `ycoords()` getters rather than accessing slots directly.
+
+```{r}
+# User-facing constructor
+ScatterPoints <- function(x = numeric(), y = numeric()) {
+  # Coerce to numeric just in case the user passes integers
+  .ScatterPoints(xcoords = as.numeric(x), ycoords = as.numeric(y))
+}
+
+# Show method
+setMethod("show", "ScatterPoints", function(object) {
+  x <- xcoords(object)
+  y <- ycoords(object)
+  n_pts <- length(x)
+  
+  cat(sprintf("An object of class 'ScatterPoints' containing %d points.\n", n_pts))
+  
+  if (n_pts > 0) {
+    # Show the first few points as a preview
+    preview_size <- min(n_pts, 5)
+    df_preview <- data.frame(
+      X = head(x, preview_size),
+      Y = head(y, preview_size)
+    )
+    print(df_preview, row.names = FALSE)
+    
+    if (n_pts > preview_size) {
+      cat(sprintf("... and %d more rows.\n", n_pts - preview_size))
+    }
+  }
+})
+
+```
+
+We usually want to be able to coerce the S4 class into some more basic classes like a `data.frame`:
+
+```{r}
+#| output: false
+# From ScatterPoints to data.frame
+setAs("ScatterPoints", "data.frame", function(from) {
+  data.frame(x = xcoords(from), y = ycoords(from))
+})
+
+# From data.frame to ScatterPoints
+setAs("data.frame", "ScatterPoints", function(from) {
+  if (!all(c("x", "y") %in% colnames(from))) {
+    stop("data.frame must contain 'x' and 'y' columns to coerce to ScatterPoints.")
+  }
+  ScatterPoints(x = from$x, y = from$y)
+})
+
+```
+
+Once the basic S4-infrastructure is done, we can implement some custom analysis function for the new class. To illustrate this, we implement a `plot` method (`plot` is already a generic function via the `BiocGenerics` package):
+
+```{r}
+#| output: false
+setMethod("plot", signature(x = "ScatterPoints", y = "missing"),
+  function(x, y, ...) {
+    plot(
+      x = xcoords(x), 
+      y = ycoords(x), 
+      xlab = "X Coordinates", 
+      ylab = "Y Coordinates", 
+      ... # We pass '...' to allow the user to specify pch, col, main, etc.
+    )
+  }
+)
+```
+
+Putting it all together, this is how the new class works:
+
+```{r}
+# Create an object
+pts <- ScatterPoints(x = c(1, 2, 3, 4, 5), y = c(4, 5, 6, 8, 10))
+show(pts)
+
+# Test Validity (This will throw an error as expected)
+bad_pts <- try(ScatterPoints(x = c(1, 2), y = c(4, 5, 6)))
+
+# Test Getters/Setters
+xcoords(pts) <- c(10, 20, 30, 40, 50)
+
+# Test Coercion
+df <- as(pts, "data.frame")
+new_pts <- as(df, "ScatterPoints")
+
+# Plot the object
+plot(pts, main = "My ScatterPoints", col = "blue", pch = 16)
+```
+
+### A Bioconductor S4-class
+
+When developing S4-classes in Bioconductor, you almost never want to implement an S4-class from scratch using primitive vectors like numeric as we did above. Rather, you want to reuse as much as possible of the vast, highly optimized, and flexible codebase from core Bioconductor packages (`BiocGenerics`, `S4Vectors`, `IRanges`, `GenomicRanges`, `BioStrings`, `SummarizedExperiment`, etc.).
+
+To illustrate the power of this inheritance approach, we will have a new class extend the `Annotated` class. `Annotated` is a virtual class, meaning it cannot be instantiated directly, but anything inheriting from `Annotated` will automatically receive the `metadata()` and `metadata<-()` slot, getters, and setters for free.
+
+By setting `contains = c("ScatterPoints", "Annotated")`, we instruct S4 to build a class that merges the slots of both parent classes.
+
+```{r}
+#| output: false
+library(S4Vectors)
+
+# Class definition and low-level constructor
+.ScatterPointsAnnotated <- setClass(
+  "ScatterPointsAnnotated",
+  contains = c("ScatterPoints", "Annotated")
+)
+
+#' User-facing constructor
+ScatterPointsAnnotated <- function(x = numeric(), y = numeric(), metadata = list()) {
+  .ScatterPointsAnnotated(xcoords = as.numeric(x), 
+      ycoords = as.numeric(y), 
+      metadata = metadata)
+}
+```
+
+`ScatterPointsAnnotated` works exactly like `ScatterPoints`, but it now also possesses the rich metadata handling standardized across Bioconductor:
+
+```{r}
+# Make the new object
+pts_ann <- ScatterPointsAnnotated(
+  x = c(1, 2, 3),
+  y = c(4, 5, 6),
+  metadata = list(experiment = "Control", researcher = "Alice")
+)
+
+# Plot the points
+plot(pts_ann)
+
+# Get the metadata
+metadata(pts_ann)
+
+# Add more metadata, e.g. a timestamp
+metadata(pts_ann)$time_of_creation <- Sys.time()
+metadata(pts_ann)
+```
+
+By leveraging the existing class hierarchy, you drastically reduce your maintenance burden and ensure your new class plays nicely with the rest of the Bioconductor ecosystem.

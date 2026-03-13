@@ -1,0 +1,231 @@
+---
+title: "Extending Bioconductor S4-classes, Part 3: SimpleList"
+author: "Malte Thodberg"
+package: S4Tutorials
+output: 
+  BiocStyle::html_document
+vignette: >
+  %\VignetteIndexEntry{Extending Bioconductor S4-classes, Part 3: SimpleList}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}  
+---
+
+```{r, include = FALSE}
+knitr::opts_chunk$set(
+  collapse = TRUE,
+  comment = "#>"
+)
+```
+
+## Background and audience
+
+This document is part of a small series on S4-classes in Bioconductor. The intended audience is intermediate to advanced level R-coders with basic knowledge of the S4 OOP system, but who are specifically interested developing new Bioconductor packages using S4.
+
+For background information on S4 in R see <https://adv-r.hadley.nz/s4.html> and <https://r-pkgs.org/man.html#man-s4>
+
+For background information on S4 in Bioconductor see the official developer guide at <https://contributions.bioconductor.org/index.html> and Hervé Pagès's canonical slides on S4 in Bioconductor: <https://bioconductor.org/help/course-materials/2017/Zurich/S4-classes-and-methods.html>
+
+## The `SimpleList` class
+
+`SimpleList` (implemented in the `S4Vectors` package) is Bioconductor's equivalent of the base R `list` class. Under the hood, it in fact stores the data in a standard R `list`, but it behaves with the key additions that it provides `mcols()` and `metadata()` for storing element-wise and global metadata.
+
+`SimpleList` extends the virtual `List` class, which has a powerful built-in functionality: it allows restrictions on the types of objects that each element of the list can hold via `elementType()`. The `IRanges` package already utilizes this for most basic cases, including `NumericList`, `IntegerList`, `CharacterList`, `RleList`, etc. Because the class type of each element is guaranteed to be the same, highly optimized functions for analysis and storage can be implemented securely.
+
+It's possible to implement this mechanism for your own S4 classes. For example, if you have developed a new S4-class and you want to be able to analyze collections of such objects, implementing a dedicated `SimpleList` extension is a fundamental tool. This document walks you through how to do this properly.
+
+The advantages of extending the `SimpleList` class include:
+
+-   Free `length()` and `[[]]` subsetting behavior.
+-   Built-in `mcols()` and `metadata()` getter and setter.
+-   Automatic class enforcement via `elementType()`.
+-   Native coercions to `list`.
+-   Integration with `endoapply()` for element modification.
+-   The ability to use the new class as columns in a `DataFrame`.
+
+Checklist for extending the `SimpleList` class:
+
+-   Define the S4 class extending the `SimpleList` virtual class with the proper prototype.
+-   Create a user-facing constructor.
+-   Implement coercions.
+-   Optional: Implement a custom `show` method.
+-   Optional: Implement `showAsCell` for `DataFrame` compatibility.
+
+## Example implementation
+
+### Central functionality
+
+Let's first make a small dummy S4 class that will represent elements of the new class. The dummy class is so simple we just the low-level constructor as the user-facing constructor.
+
+```{r, results = 'hide', message = FALSE, warning = FALSE}
+library(S4Vectors)
+
+# Dummy class definition of low-level constructor.
+Element <- setClass("Element",
+                    contains="Annotated",
+                    slots=c(mat="matrix",
+                            val="numeric"))
+
+# Methods for getting the value
+setMethod("score", signature = "Element", definition = function(x) score(x))
+
+# Methods for inspecting the matrix slot
+setMethod("nrow", signature = "Element", definition = function(x){
+    nrow(x@mat)
+})
+
+setMethod("ncol", signature = "Element", definition = function(x){
+    ncol(x@mat)
+})
+
+# Method for normalizing/scaling the matrix values of the matrix
+setMethod("normalize", signature = "Element", definition = function(object, ...){
+    object@mat <- scale(object@mat, ...)
+    object
+})
+```
+
+Then we define a `SimpleList` extension that only hold `Element` objects. Note the absolute necessity of specifying the prototype correctly when defining the class:
+
+```{r, results = 'hide', message = FALSE, warning = FALSE}
+# Class definition and low-level constructor
+.ElementList <- setClass("ElementList",
+                    contains="SimpleList",
+                    prototype = list(elementType="Element"))
+
+# User-facing constructor
+# TO-DO: Why is new_SimpleList_from_list not exported?
+ElementList <- function(...){
+    o <- S4Vectors:::new_SimpleList_from_list(Class = "ElementList",
+                                              x = list(...))
+
+    # Check and Return
+    validObject(o)
+    o
+}
+```
+
+Next, we implement some basic coercions to allow us to safely convert a generic `SimpleList` or base R `list` into an `ElementList`. Notice how we ensure that `mcols` and `metadata` are safely transferred so data isn't lost during coercion:
+
+```{r, results = 'hide', message = FALSE, warning = FALSE}
+setAs("SimpleList", "ElementList", function(from, to){
+    o <- S4Vectors:::new_SimpleList_from_list(Class="ElementList",
+                                              x=as(from, "list"),
+                                              mcols=mcols(from))
+    metadata(o) <- metadata(from)
+    
+    validObject(o)
+    
+    o
+})
+
+# Coerce from a base list
+setAs("list", "ElementList", function(from, to){
+    o <- S4Vectors:::new_SimpleList_from_list(Class = "ElementList",
+                                              x = from)
+    validObject(o)
+    o
+})
+```
+
+That's it! Let's test out the new class:
+
+```{r}
+# Use the ElementList constructor
+ElementList(Element(), Element())
+
+# The List constructor is also smart enough to return an ElementList
+List(Element(), Element())
+
+# We can coerce general lists into the more specialized class:
+l1 <- list(Element(), Element())
+as(l1, "ElementList")
+as(SimpleList(l1), "ElementList")
+
+# Note that this fails if we try to give mixed objects
+List(Element(), Element(), 1)
+try(ElementList(Element(), Element(), 1))
+
+# Safe replacement works of of the box
+el <- ElementList(Element(), Element())
+el[[2]] <- Element()
+try(el[[1]] <- "a")
+```
+
+### Implementing specialized methods
+
+Since we know that an `ElementList` strictly contains `Element` objects, we can implement optimized or quality-of-life functions for interacting with the class. For example, we could directly retrieve the dimensions of every inner matrix:
+
+```{r}
+# Shape information for all Elements in an ElementList:
+setMethod("nrows", signature = "ElementList", definition = function(x){
+    vapply(x, FUN = nrow, FUN.VALUE = integer(1))
+})
+
+setMethod("ncols", signature = "ElementList", definition = function(x){
+    vapply(x, FUN = ncol, FUN.VALUE = integer(1))
+})
+```
+
+This can greatly simplify downstream code:
+
+```{r}
+# Base list of Element objects
+l2 <- list(Element(mat=matrix(rnorm(10), ncol = 1)),
+           Element(mat=matrix(rnorm(10), ncol = 2)),
+           Element(mat=matrix(rnorm(10), ncol = 5)))
+
+# Getting the shape
+sapply(l2, nrow)
+sapply(l2, ncol)
+
+# Using the new ElementList-class
+l3 <- as(l2, "ElementList")
+nrows(l3)
+ncols(l3)
+```
+
+As a side note, the `endoapply` function is incredibly useful for modifying a `List` derivative while keeping the output as the exact same class:
+
+```{r}
+# Normalize each Element object of a list: Returns a list
+lapply(l3, normalize)
+
+# Normalize each Element object of a list: Returns an ElementList
+endoapply(l3, normalize)
+```
+
+If you find yourself frequently using this `endoapply` loop for a specific function, you should consider implementing a direct `normalize` method for `ElementList` that wraps the `endoapply` call.
+
+### Improving show methods
+
+The default `List` show method is decent: It displays the length and class of the `List` derivative, preventing massive lists from swamping the console. We can customize this by calling `callNextMethod()` and appending some extra metadata below:
+
+```{r}
+# show method
+setMethod("show", signature = "ElementList", definition = function(object){
+  callNextMethod()
+  cat("nrows:", BiocBaseUtils::selectSome(nrows(object)))
+  cat("ncols:", BiocBaseUtils::selectSome(ncols(object)))
+})
+```
+
+Along the same lines, we can add a `showAsCell` method to allow the new class to format itself neatly when nested as a column inside a `DataFrame`:
+
+```{r}
+# showAsCell method
+setMethod("showAsCell", signature = "ElementList", definition = function(object){
+  paste0("Element(", nrows(object), ",", ncols(object),")")
+})
+```
+
+Let's see both in action:
+
+```{r}
+# Improved ElementList visuals
+l3
+
+# Improved ElementList visuals in a DataFrame
+DataFrame(l3)
+```
+
+While not strictly required, adding these two display methods makes the class much friendlier for your users to interact with interactively.
